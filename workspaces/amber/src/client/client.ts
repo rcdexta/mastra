@@ -733,9 +733,12 @@ export class AmberClient {
   /**
    * Creates a sandbox on the fleet and waits until it is ready.
    *
-   * Level 0 defaults to `network: "none"`. Pass `network: "trusted"` (with optional
-   * `allowHosts`) for curated domain-allowlisted egress, or `network: "public"` for open
-   * public internet egress. Applies `defaultTtlSeconds` (3600s) unless overridden (`null` = persistent).
+   * Omitting `network` (`undefined`) leaves `network` unset on the request, blocking
+   * public internet egress while leaving Amber's internal model gateway reachable on
+   * current `v110` hosts. Pass `network: "public"` for open public internet egress;
+   * `network: "trusted"` (with optional `allowHosts`) and explicit `network: "none"`
+   * are supported on hosts with the corresponding egress policy rolled out. Applies
+   * `defaultTtlSeconds` (3600s) unless overridden (`null` = persistent).
    */
   async create(opts: CreateSandboxOptions = {}): Promise<Sandbox> {
     if (opts.idempotencyKey !== undefined) {

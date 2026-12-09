@@ -8,9 +8,9 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import {
   DirectoryNotEmptyError,
@@ -41,9 +41,11 @@ const hasGnuTools = (() => {
   }
 })();
 
-function createLocalExecSandbox() {
+function createLocalExecSandbox(extraEnv?: Record<string, string>) {
   const exec = vi.fn(async (argv: string[], options: ExecOptions = {}): Promise<ExecResult> => {
-    const child = spawn(argv[0]!, argv.slice(1));
+    const child = spawn(argv[0]!, argv.slice(1), {
+      env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+    });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     child.stdout.on('data', chunk => stdout.push(chunk));
@@ -313,6 +315,54 @@ describe('AmberFilesystem (POSIX transfer overlap & overwrite safety)', () => {
     await fs.moveFile('a/b', 'dst2', { overwrite: true });
     expect(await fs.readFile('dst2/file.txt', { encoding: 'utf-8' })).toBe('precious');
     expect(await fs.exists('a/b')).toBe(false);
+  });
+
+  it('preserves backup at $t/old and reports recovery path when staged copy overwrite and rollback both fail', async () => {
+    const fakeBin = mkdtempSync(join(tmpdir(), 'amber-fs-fakebin-'));
+    try {
+      const realMv = execFileSync('which', ['mv'], { encoding: 'utf8' }).trim();
+      const counterFile = join(fakeBin, 'mv-count');
+      writeFileSync(counterFile, '0');
+      const fakeMv = join(fakeBin, 'mv');
+      writeFileSync(
+        fakeMv,
+        `#!/bin/sh
+n=$(cat "${counterFile}")
+n=$((n + 1))
+printf '%s' "$n" > "${counterFile}"
+if [ "$n" -eq 1 ]; then
+  exec "${realMv}" "$@"
+fi
+exit 1
+`,
+      );
+      chmodSync(fakeMv, 0o755);
+
+      const failFs = new AmberFilesystem({
+        sandbox: createLocalExecSandbox({ PATH: `${fakeBin}:${process.env.PATH ?? ''}` }).sandbox,
+        basePath: root,
+      });
+
+      await failFs.writeFile('src.txt', 'new-content');
+      await failFs.writeFile('dst.txt', 'original-backup');
+
+      let errMsg = '';
+      try {
+        await failFs.copyFile('src.txt', 'dst.txt', { overwrite: true });
+      } catch (err) {
+        expect(err).toBeInstanceOf(FilesystemError);
+        errMsg = (err as Error).message;
+      }
+      expect(errMsg).toMatch(/Failed to restore .*backup preserved at (.+\/old)/);
+      const match = /backup preserved at (.+\/old)/.exec(errMsg);
+      expect(match).not.toBeNull();
+      const backupPath = match![1]!;
+      expect(existsSync(backupPath)).toBe(true);
+      expect(readFileSync(backupPath, 'utf8')).toBe('original-backup');
+      expect(existsSync(join(dirname(backupPath), 'new'))).toBe(false);
+    } finally {
+      rmSync(fakeBin, { recursive: true, force: true });
+    }
   });
 });
 
