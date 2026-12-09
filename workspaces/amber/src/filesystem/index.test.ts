@@ -333,6 +333,7 @@ printf '%s' "$n" > "${counterFile}"
 if [ "$n" -eq 1 ]; then
   exec "${realMv}" "$@"
 fi
+printf 'mv: cannot move: Permission denied\n' >&2
 exit 1
 `,
       );

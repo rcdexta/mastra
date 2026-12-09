@@ -68,6 +68,7 @@ const EXIT = {
   NOT_EMPTY: 6,
   NO_PARENT: 7,
   OUTSIDE: 8,
+  ROLLBACK_FAILED: 9,
 } as const;
 
 /**
@@ -83,7 +84,7 @@ const SCRIPTS = {
   write: `${PARENT_CHECK} [ "$3" = 0 ] && [ -e "$1" ] && exit ${EXIT.EXISTS}; cat > "$1"`,
   append: `${PARENT_CHECK} cat >> "$1"`,
   deleteFile: `if [ ! -e "$1" ] && [ ! -L "$1" ]; then [ "$2" = 1 ] && exit 0; exit ${EXIT.NOT_FOUND}; fi; [ -d "$1" ] && exit ${EXIT.IS_DIR}; rm -f -- "$1"`,
-  transfer: `[ -e "$1" ] || exit ${EXIT.NOT_FOUND}; if [ -d "$1" ] && [ "$5" = cp ] && [ "$3" != 1 ]; then exit ${EXIT.IS_DIR}; fi; r1=$(canon "$1") || exit ${EXIT.OUTSIDE}; r2=$(canon "$2") || exit ${EXIT.OUTSIDE}; if [ "$r1" = "$r2" ]; then exit ${EXIT.EXISTS}; fi; case "$r2" in "$r1"/*) exit ${EXIT.EXISTS};; esac; case "$r1" in "$r2"/*) exit ${EXIT.EXISTS};; esac; if [ -e "$2" ] || [ -L "$2" ]; then [ "$1" -ef "$2" ] && exit ${EXIT.EXISTS}; [ "$4" = 0 ] && exit ${EXIT.EXISTS}; fi; d=$(dirname -- "$2"); mkdir -p -- "$d" || exit 1; if [ -e "$2" ] || [ -L "$2" ]; then t=$(mktemp -d "$d/.amber-xfer.XXXXXX") || exit 1; if [ "$5" = mv ]; then mv -- "$2" "$t/old" || { rmdir -- "$t" 2>/dev/null; exit 1; }; if mv -- "$1" "$2"; then rm -rf -- "$t"; else if mv -- "$t/old" "$2" 2>/dev/null; then rmdir -- "$t" 2>/dev/null; else printf 'Failed to restore %s; backup preserved at %s/old\\n' "$2" "$t" >&2; fi; exit 1; fi; else if cp -R -- "$1" "$t/new"; then mv -- "$2" "$t/old" || { rm -rf -- "$t"; exit 1; }; if mv -- "$t/new" "$2"; then rm -rf -- "$t"; else rm -rf -- "$t/new"; if mv -- "$t/old" "$2" 2>/dev/null; then rmdir -- "$t" 2>/dev/null; else printf 'Failed to restore %s; backup preserved at %s/old\\n' "$2" "$t" >&2; fi; exit 1; fi; else rm -rf -- "$t"; exit 1; fi; fi; else if [ "$5" = mv ]; then mv -- "$1" "$2"; else cp -R -- "$1" "$2"; fi; fi`,
+  transfer: `[ -e "$1" ] || exit ${EXIT.NOT_FOUND}; if [ -d "$1" ] && [ "$5" = cp ] && [ "$3" != 1 ]; then exit ${EXIT.IS_DIR}; fi; r1=$(canon "$1") || exit ${EXIT.OUTSIDE}; r2=$(canon "$2") || exit ${EXIT.OUTSIDE}; if [ "$r1" = "$r2" ]; then exit ${EXIT.EXISTS}; fi; case "$r2" in "$r1"/*) exit ${EXIT.EXISTS};; esac; case "$r1" in "$r2"/*) exit ${EXIT.EXISTS};; esac; if [ -e "$2" ] || [ -L "$2" ]; then [ "$1" -ef "$2" ] && exit ${EXIT.EXISTS}; [ "$4" = 0 ] && exit ${EXIT.EXISTS}; fi; d=$(dirname -- "$2"); mkdir -p -- "$d" || exit 1; if [ -e "$2" ] || [ -L "$2" ]; then t=$(mktemp -d "$d/.amber-xfer.XXXXXX") || exit 1; if [ "$5" = mv ]; then mv -- "$2" "$t/old" || { rmdir -- "$t" 2>/dev/null; exit 1; }; if mv -- "$1" "$2"; then rm -rf -- "$t"; else if mv -- "$t/old" "$2" 2>/dev/null; then rmdir -- "$t" 2>/dev/null; exit 1; else printf 'Failed to restore %s; backup preserved at %s/old\\n' "$2" "$t" >&2; exit ${EXIT.ROLLBACK_FAILED}; fi; fi; else if cp -R -- "$1" "$t/new"; then mv -- "$2" "$t/old" || { rm -rf -- "$t"; exit 1; }; if mv -- "$t/new" "$2"; then rm -rf -- "$t"; else rm -rf -- "$t/new"; if mv -- "$t/old" "$2" 2>/dev/null; then rmdir -- "$t" 2>/dev/null; exit 1; else printf 'Failed to restore %s; backup preserved at %s/old\\n' "$2" "$t" >&2; exit ${EXIT.ROLLBACK_FAILED}; fi; fi; else rm -rf -- "$t"; exit 1; fi; fi; else if [ "$5" = mv ]; then mv -- "$1" "$2"; else cp -R -- "$1" "$2"; fi; fi`,
   mkdir: `if [ "$2" = 1 ]; then [ -e "$1" ] && [ ! -d "$1" ] && exit ${EXIT.EXISTS}; mkdir -p -- "$1"; else [ -e "$1" ] && exit ${EXIT.EXISTS}; [ -d "$(dirname -- "$1")" ] || exit ${EXIT.NO_PARENT}; mkdir -- "$1"; fi`,
   rmdir: `if [ ! -e "$1" ]; then [ "$3" = 1 ] && exit 0; exit ${EXIT.NOT_FOUND}; fi; [ -d "$1" ] || exit ${EXIT.NOT_DIR}; if [ "$2" = 1 ]; then rm -rf -- "$1"; else [ -z "$(ls -A -- "$1")" ] || exit ${EXIT.NOT_EMPTY}; rmdir -- "$1"; fi`,
   readdir: `[ -e "$1" ] || exit ${EXIT.NOT_FOUND}; [ -d "$1" ] || exit ${EXIT.NOT_DIR}; find "$1" -mindepth 1 -maxdepth "$2" -exec sh -c 'b=$1; shift; for p; do if [ -d "$p" ]; then t=d; else t=f; fi; o=$t; l=; if [ -L "$p" ]; then o=l; l=$(readlink -- "$p"); fi; s=0; if [ "$o" = f ]; then s=$(($(wc -c < "$p"))); fi; printf "%s\\0%s\\0%s\\0%s\\0%s\\0" "$t" "$o" "$s" "\${p#"$b"/}" "$l"; done' sh "$1" {} +`,
@@ -335,6 +336,14 @@ export class AmberFilesystem extends MastraFilesystem {
         throw new DirectoryNotEmptyError(filePath);
       case EXIT.OUTSIDE:
         throw new PermissionError(filePath, 'access outside filesystem base path');
+      case EXIT.ROLLBACK_FAILED: {
+        const message = result.stderr.trim();
+        throw new FilesystemError(
+          `[AmberFilesystem] ${script} failed for ${filePath} (exit ${result.exitCode})${message ? `: ${message}` : ''}`,
+          'EIO',
+          filePath,
+        );
+      }
       default: {
         const message = result.stderr.trim();
         if (/permission denied|read-only file system/i.test(message)) {
