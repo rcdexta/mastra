@@ -220,6 +220,16 @@ export class BufferedTlsSocket {
     return this.#closed || this.socket.destroyed || !this.socket.writable;
   }
 
+  /** Keeps the Node.js event loop alive while this socket is checked out for active I/O. */
+  ref(): void {
+    this.socket.ref();
+  }
+
+  /** Allows the Node.js process to exit naturally while this socket sits idle in a keep-alive pool. */
+  unref(): void {
+    this.socket.unref();
+  }
+
   /** Pushes unused bytes (e.g. read past HTTP response boundary) back to the head of the queue. */
   unshift(buf: Buffer): void {
     if (buf.length === 0) return;

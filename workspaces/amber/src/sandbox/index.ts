@@ -96,6 +96,7 @@ export class AmberSandbox extends MastraSandbox {
   private _client: AmberClient | null = null;
   private readonly _injectedClient: boolean;
   private _sandbox: AmberSdkSandbox | null = null;
+  private _knownSandboxId: string | null = null;
   private _heartbeat: LeaseHeartbeatHandle | null = null;
   private _createdAt: Date | null = null;
   private _owned = false;
@@ -126,7 +127,7 @@ export class AmberSandbox extends MastraSandbox {
     this._template = options.template;
     this._network = options.network;
     this._allowHosts = options.allowHosts;
-    this._ttlSeconds = 'ttlSeconds' in options ? (options.ttlSeconds ?? null) : DEFAULT_TTL_SECONDS;
+    this._ttlSeconds = options.ttlSeconds === undefined ? DEFAULT_TTL_SECONDS : options.ttlSeconds;
     this._labels = options.labels ? { ...options.labels } : undefined;
     this._timeout = options.timeout;
     this.defaultCommandTimeout = options.timeout;
@@ -183,10 +184,21 @@ export class AmberSandbox extends MastraSandbox {
 
     const client = this.getClient();
 
+    // Reconnect to a previously started sandbox (e.g. after stop()) without creating a duplicate.
+    if (this._knownSandboxId) {
+      const sb = await client.get(this._knownSandboxId);
+      this._sandbox = sb;
+      this._createdAt = sb.info.createdAt ? new Date(sb.info.createdAt) : (this._createdAt ?? new Date());
+      this._startHeartbeatIfNeeded(sb);
+      this.logger.debug(`${LOG_PREFIX} Reconnected to sandbox`, { id: sb.id });
+      return { outcome: 'connected' };
+    }
+
     // Attach to an existing Amber box ID when explicitly supplied.
     if (this._requestedId && RE_BOX_ID.test(this._requestedId)) {
       const sb = await client.get(this._requestedId);
       this._sandbox = sb;
+      this._knownSandboxId = sb.id;
       this._owned = false;
       this._createdAt = sb.info.createdAt ? new Date(sb.info.createdAt) : new Date();
       this._startHeartbeatIfNeeded(sb);
@@ -220,6 +232,7 @@ export class AmberSandbox extends MastraSandbox {
     }
 
     this._sandbox = sb;
+    this._knownSandboxId = sb.id;
     this._owned = true;
     this._createdAt = sb.info.createdAt ? new Date(sb.info.createdAt) : new Date();
     this._startHeartbeatIfNeeded(sb);
@@ -229,7 +242,8 @@ export class AmberSandbox extends MastraSandbox {
 
   /**
    * Release local resources: stop the lease heartbeat, kill tracked background processes,
-   * and close pooled TLS connections. Does NOT delete the remote sandbox.
+   * and close pooled TLS connections. Does NOT delete the remote sandbox, and remembers
+   * its ID so a subsequent `start()` reconnects and `destroy()` deletes owned sandboxes.
    */
   async stop(): Promise<void> {
     this._stopHeartbeat();
@@ -245,26 +259,40 @@ export class AmberSandbox extends MastraSandbox {
   /**
    * Stop local processes/heartbeat, delete the remote sandbox when owned (or when
    * `deleteOnDestroy: true`), and close the underlying client connections.
-   * A sandbox that no longer exists (404) is treated as already destroyed.
+   * A sandbox that no longer exists (404/410) is treated as already destroyed.
+   * On transient delete failure, local handles are closed while keeping the sandbox ID
+   * so a subsequent `destroy()` call can retry deletion without leaking the box.
    */
   async destroy(): Promise<void> {
     this._stopHeartbeat();
     await this._killTrackedProcesses();
     const sb = this._sandbox;
+    const knownId = sb?.id ?? this._knownSandboxId;
     const shouldDelete = this._deleteOnDestroy ?? this._owned;
-    this._sandbox = null;
 
     try {
-      if (sb && shouldDelete) {
+      if (knownId && shouldDelete) {
         try {
-          await sb.delete();
+          if (sb) {
+            await sb.delete();
+          } else {
+            await this.getClient().delete(knownId);
+          }
         } catch (error) {
           if (!(error instanceof AmberApiError && (error.status === 404 || error.status === 410))) {
+            sb?.close();
+            this._sandbox = null;
             throw error;
           }
         }
+        this._sandbox = null;
+        this._knownSandboxId = null;
+        this._owned = false;
       } else {
         sb?.close();
+        this._sandbox = null;
+        this._knownSandboxId = null;
+        this._owned = false;
       }
     } finally {
       if (!this._injectedClient && this._client) {

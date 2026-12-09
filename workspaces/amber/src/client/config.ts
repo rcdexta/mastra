@@ -461,29 +461,52 @@ export function verifyDoorTrust(fileStat: DoorTrustStat, parentStat: DoorTrustSt
   if (!fileStat.isFile?.()) {
     throw new AmberConfigError('Amber door config file must be a regular file');
   }
-  if (currentUid !== null) {
-    if (parentStat.uid !== currentUid) {
-      throw new AmberConfigError('Amber door config parent directory must be owned by the current user');
-    }
-    if ((parentStat.mode & 0o022) !== 0) {
-      throw new AmberConfigError(
-        'Amber door config parent directory permissions are too open (must not be group/world writable; run `chmod 700 ~/.amber`)',
-      );
-    }
-    if (fileStat.uid !== currentUid) {
-      throw new AmberConfigError('Amber door config file must be owned by the current user');
-    }
-    if ((fileStat.mode & 0o022) !== 0) {
-      throw new AmberConfigError(
-        'Amber door config file permissions are too open (must not be group/world writable; run `chmod 600 ~/.amber/door`)',
-      );
-    }
+  if (currentUid === null) {
+    throw new AmberConfigError('Amber door config file requires POSIX ownership and O_NOFOLLOW support');
+  }
+  if (parentStat.uid !== currentUid) {
+    throw new AmberConfigError('Amber door config parent directory must be owned by the current user');
+  }
+  if ((parentStat.mode & 0o022) !== 0) {
+    throw new AmberConfigError(
+      'Amber door config parent directory permissions are too open (must not be group/world writable; run `chmod 700 ~/.amber`)',
+    );
+  }
+  if (fileStat.uid !== currentUid) {
+    throw new AmberConfigError('Amber door config file must be owned by the current user');
+  }
+  if ((fileStat.mode & 0o022) !== 0) {
+    throw new AmberConfigError(
+      'Amber door config file permissions are too open (must not be group/world writable; run `chmod 600 ~/.amber/door`)',
+    );
   }
 }
 
-function readDoorFileStrict(doorPath: string): Buffer | null {
-  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
-  const flags = fs.constants.O_RDONLY | noFollow;
+export interface DoorReadPlatform {
+  getuid?: (() => number) | null;
+  noFollowFlag?: number;
+  nonBlockFlag?: number;
+}
+
+export function readDoorFileStrict(doorPath: string, platform: DoorReadPlatform = {}): Buffer | null {
+  const getuidFn =
+    platform.getuid !== undefined ? platform.getuid : typeof process.getuid === 'function' ? process.getuid : null;
+  const noFollow = platform.noFollowFlag !== undefined ? platform.noFollowFlag : (fs.constants.O_NOFOLLOW ?? 0);
+  const nonBlock = platform.nonBlockFlag !== undefined ? platform.nonBlockFlag : (fs.constants.O_NONBLOCK ?? 0);
+
+  if (getuidFn === null || !noFollow) {
+    try {
+      fs.lstatSync(doorPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return null;
+      }
+      throw new AmberConfigError('Amber door config file requires POSIX ownership and O_NOFOLLOW support');
+    }
+    throw new AmberConfigError('Amber door config file requires POSIX ownership and O_NOFOLLOW support');
+  }
+
+  const flags = fs.constants.O_RDONLY | noFollow | nonBlock;
   let fd: number;
   try {
     fd = fs.openSync(doorPath, flags);
@@ -508,8 +531,7 @@ function readDoorFileStrict(doorPath: string): Buffer | null {
       const code = (err as NodeJS.ErrnoException).code ?? 'error';
       throw new AmberConfigError(`Amber door config parent directory cannot be inspected: ${code}`);
     }
-    const currentUid = typeof process.getuid === 'function' ? process.getuid() : null;
-    verifyDoorTrust(st, parentSt, currentUid);
+    verifyDoorTrust(st, parentSt, getuidFn());
 
     const chunks: Buffer[] = [];
     let total = 0;

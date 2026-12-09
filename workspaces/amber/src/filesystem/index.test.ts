@@ -272,6 +272,50 @@ describe('AmberFilesystem (construction & contract)', () => {
   });
 });
 
+describe('AmberFilesystem (POSIX transfer overlap & overwrite safety)', () => {
+  let root: string;
+  let fs: AmberFilesystem;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'amber-fs-xfer-'));
+    fs = new AmberFilesystem({ sandbox: createLocalExecSandbox().sandbox, basePath: root });
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('rejects overlapping copy/move destinations without deleting source data', async () => {
+    await fs.writeFile('a/b/file.txt', 'precious');
+
+    // Same path
+    await expect(fs.copyFile('a/b/file.txt', 'a/b/file.txt')).rejects.toThrow(FileExistsError);
+    await expect(fs.moveFile('a', './a', { overwrite: true })).rejects.toThrow(FileExistsError);
+
+    // Destination inside source (e.g. cp -R /a /a/b/sub, mv /a /a/sub)
+    await expect(fs.copyFile('a', 'a/sub', { recursive: true, overwrite: true })).rejects.toThrow(FileExistsError);
+    await expect(fs.moveFile('a', 'a/sub', { overwrite: true })).rejects.toThrow(FileExistsError);
+
+    // Source inside destination (e.g. mv /a/b /a, cp /a/b /a — previously would rm -rf /a first!)
+    await expect(fs.moveFile('a/b', 'a', { overwrite: true })).rejects.toThrow(FileExistsError);
+    await expect(fs.copyFile('a/b', 'a', { recursive: true, overwrite: true })).rejects.toThrow(FileExistsError);
+
+    // Confirm source data survived every rejected operation intact.
+    expect(await fs.readFile('a/b/file.txt', { encoding: 'utf-8' })).toBe('precious');
+
+    // Non-overlapping overwrite still replaces destination cleanly.
+    await fs.writeFile('dst/old.txt', 'old');
+    await fs.copyFile('a/b', 'dst', { recursive: true, overwrite: true });
+    expect(await fs.readFile('dst/file.txt', { encoding: 'utf-8' })).toBe('precious');
+    expect(await fs.exists('dst/old.txt')).toBe(false);
+
+    await fs.writeFile('dst2/old.txt', 'old2');
+    await fs.moveFile('a/b', 'dst2', { overwrite: true });
+    expect(await fs.readFile('dst2/file.txt', { encoding: 'utf-8' })).toBe('precious');
+    expect(await fs.exists('a/b')).toBe(false);
+  });
+});
+
 describe.skipIf(!hasGnuTools)('AmberFilesystem (GNU shell end-to-end)', () => {
   let root: string;
   let fs: AmberFilesystem;

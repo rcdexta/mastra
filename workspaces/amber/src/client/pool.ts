@@ -190,6 +190,7 @@ export class AmberTransport {
     while (this.#sitePool.length > 0) {
       const item = this.#sitePool.pop()!;
       if (now - item.lastUsedMs < SITE_IDLE_TTL_MS && item.conn.isReusable) {
+        item.conn.ref();
         return { conn: item.conn, reused: true };
       }
       item.conn.close();
@@ -211,6 +212,7 @@ export class AmberTransport {
       conn.close();
       return;
     }
+    conn.unref();
     this.#sitePool.push({ conn, lastUsedMs: Date.now() });
     while (this.#sitePool.length > this.maxPoolSize) {
       this.#sitePool.shift()!.conn.close();
@@ -312,6 +314,7 @@ export class AmberTransport {
     while (pool.length > 0) {
       const item = pool.pop()!;
       if (now - item.lastUsedMs < DOOR_IDLE_TTL_MS && item.conn.isReusable) {
+        item.conn.ref();
         found = item.conn;
         break;
       }
@@ -369,6 +372,7 @@ export class AmberTransport {
       pool = [];
       this.#doorPools.set(key, pool);
     }
+    conn.unref();
     pool.push({ conn, lastUsedMs: Date.now() });
 
     let epLru = this.#doorEndpointLru.get(ep);
@@ -633,6 +637,7 @@ export class AmberTransport {
       session.conn.close();
       return;
     }
+    session.conn.unref();
     entry.readySessions.push(session);
     this.#prewarmLru.push(sandboxId);
     const cap = Math.max(1, this.maxPrewarmedTotal);
@@ -903,6 +908,7 @@ export class AmberTransport {
       while (entry.readySessions.length > 0) {
         const cand = entry.readySessions.shift()!;
         if (isBoundSessionFresh(cand, nowMs, nowUnix) && cand.conn.isReusable) {
+          cand.conn.ref();
           return { session: cand, fromCache: true };
         }
         cand.conn.close();

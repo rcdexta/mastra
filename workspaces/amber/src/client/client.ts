@@ -804,18 +804,61 @@ export class AmberClient {
     return new Sandbox(this, sandboxInfoFromDict(data));
   }
 
-  /** Creates a sandbox, runs `fn(sandbox)`, and guarantees `sandbox.delete()` on exit. */
+  /**
+   * Creates a sandbox, runs `fn(sandbox)`, and guarantees `sandbox.delete()` on exit.
+   *
+   * Reconciles any sandbox allocated on the site if `create()` fails ambiguously
+   * (e.g. a lost reply or 504), and propagates `delete()` errors when `fn` succeeded.
+   */
   async withSandbox<T>(opts: CreateSandboxOptions, fn: (sandbox: Sandbox) => Promise<T>): Promise<T> {
-    const sb = await this.create(opts);
+    const createToken = `w_${crypto.randomBytes(6).toString('hex')}`;
+    const createOpts: CreateSandboxOptions = {
+      ...opts,
+      labels: {
+        ...(opts.labels ?? {}),
+        amber_with_id: createToken,
+      },
+    };
+    let sb: Sandbox;
     try {
-      return await fn(sb);
-    } finally {
+      sb = await this.create(createOpts);
+    } catch (err) {
       try {
-        await sb.delete();
+        const orphans = await this.list({ labels: { amber_with_id: createToken } });
+        for (const orphan of orphans) {
+          if (orphan.id) {
+            await this.delete(orphan.id).catch(() => {});
+          }
+        }
       } catch {
-        sb.close();
+        // Best-effort sweep only; never mask the original create error.
+      }
+      throw err;
+    }
+
+    let callbackErr: unknown;
+    let callbackThrew = false;
+    let result!: T;
+    try {
+      result = await fn(sb);
+    } catch (err) {
+      callbackErr = err;
+      callbackThrew = true;
+    }
+
+    try {
+      await sb.delete();
+    } catch (deleteErr) {
+      sb.close();
+      if (!callbackThrew) {
+        throw deleteErr;
       }
     }
+
+    if (callbackThrew) {
+      throw callbackErr;
+    }
+    return result;
   }
 
   /** Fetches live sandbox metadata from its host and returns a `Sandbox` handle. */

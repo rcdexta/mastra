@@ -6,6 +6,7 @@
  * editor provider config sanitization, and vendored client TLS pinning / cleanup.
  */
 
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -24,7 +25,7 @@ import type {
   SandboxInfo as AmberSdkSandboxInfo,
 } from '../client';
 import { cborBytes, cborEncode, cborMap, cborText, cborUInt } from '../client/cbor';
-import { resolveSiteConfig, verifyDoorTrust } from '../client/config';
+import { readDoorFileStrict, resolveSiteConfig, verifyDoorTrust } from '../client/config';
 import { sanitizeErrorText } from '../client/errors';
 import { httpExchange, httpUpgrade, PreSendError, TransportIoError } from '../client/http';
 import { AAD_PLACEMENT, b64urlEncode, ed25519PublicFromSeed, ISSUER, keyIdOf, sign1WithSeed } from '../client/pass';
@@ -402,15 +403,54 @@ describe('AmberSandbox', () => {
       expect(sdkSandbox.raw.delete).toHaveBeenCalledTimes(1);
     });
 
-    it('destroy() propagates non-404 errors', async () => {
-      const { client, sdkSandbox } = makeFakeClient();
+    it('destroy() propagates non-404 errors and retries deletion cleanly on subsequent destroy()', async () => {
+      const { client, raw, sdkSandbox } = makeFakeClient();
       sdkSandbox.raw.delete.mockRejectedValueOnce(
-        new AmberApiError({ status: 500, code: 'internal', message: 'server error' }),
+        new AmberApiError({ status: 503, code: 'service_unreachable', message: 'server error' }),
       );
 
       const sb = new AmberSandbox({ client });
       await sb.start();
       await expect(sb._destroy()).rejects.toThrow(/server error/);
+      expect(sdkSandbox.raw.delete).toHaveBeenCalledTimes(1);
+      expect(sdkSandbox.raw.close).toHaveBeenCalledTimes(1);
+
+      // Retry after transient 503 deletes the remembered owned sandbox ID via client.delete().
+      await expect(sb._destroy()).resolves.toBeUndefined();
+      expect(sb.status).toBe('destroyed');
+      expect(raw.delete).toHaveBeenCalledWith('box_abcdefghijklmnop');
+    });
+
+    it('stop() -> destroy() still deletes the owned remote sandbox', async () => {
+      const { client, raw, sdkSandbox } = makeFakeClient();
+      const sb = new AmberSandbox({ client });
+      await sb.start();
+      await sb._stop();
+      expect(sdkSandbox.raw.delete).not.toHaveBeenCalled();
+
+      await sb._destroy();
+      expect(sb.status).toBe('destroyed');
+      expect(raw.delete).toHaveBeenCalledWith('box_abcdefghijklmnop');
+    });
+
+    it('stop() -> start() reconnects to the existing owned sandbox without creating a duplicate', async () => {
+      const { client, raw, sdkSandbox } = makeFakeClient();
+      const sb = new AmberSandbox({ client });
+      await expect(sb.start()).resolves.toEqual({ outcome: 'created' });
+      expect(raw.create).toHaveBeenCalledTimes(1);
+
+      await sb._stop();
+      expect(sb.status).toBe('stopped');
+
+      await expect(sb.start()).resolves.toEqual({ outcome: 'connected' });
+      expect(sb.status).toBe('running');
+      expect(raw.create).toHaveBeenCalledTimes(1);
+      expect(raw.get).toHaveBeenCalledWith('box_abcdefghijklmnop');
+      expect(sdkSandbox.raw.startLeaseHeartbeat).toHaveBeenCalledTimes(2);
+
+      // Ownership is preserved across stop() -> start(), so destroy() still deletes it.
+      await sb._destroy();
+      expect(sdkSandbox.raw.delete).toHaveBeenCalledTimes(1);
     });
 
     it('fork() delegates to the underlying Amber sandbox', async () => {
@@ -478,6 +518,19 @@ describe('AmberSandbox', () => {
       expect((sb as unknown as Record<string, unknown>)._siteAddress).toBeUndefined();
       expect((sb as unknown as Record<string, unknown>)._sitePin).toBeUndefined();
       expect((sb as unknown as Record<string, unknown>)._passPubkeys).toBeUndefined();
+    });
+
+    it('defaults ttlSeconds to 3600 (with heartbeat) when omitted from createSandbox({})', async () => {
+      const { client, raw, sdkSandbox } = makeFakeClient();
+      const sb = amberSandboxProvider.createSandbox({}) as AmberSandbox;
+      // Inject fake client to verify create() receives default 3600s lease instead of null.
+      (sb as unknown as Record<string, unknown>)._client = client;
+      (sb as unknown as Record<string, unknown>)._injectedClient = true;
+
+      await sb.start();
+      expect(raw.create).toHaveBeenCalledWith(expect.objectContaining({ ttlSeconds: 3600 }));
+      expect(sdkSandbox.raw.startLeaseHeartbeat).toHaveBeenCalledWith(3600, expect.any(Object));
+      await sb._destroy();
     });
   });
 });
@@ -771,6 +824,20 @@ describe('vendored AmberClient safety guarantees', () => {
       expect(() => verifyDoorTrust(okFile, okDir, 1000)).not.toThrow();
       expect(() => verifyDoorTrust({ ...okFile, uid: 0 }, okDir, 1000)).toThrow(AmberConfigError);
       expect(() => verifyDoorTrust(okFile, { ...okDir, uid: 0 }, 1000)).toThrow(AmberConfigError);
+      expect(() => verifyDoorTrust(okFile, okDir, null)).toThrow(AmberConfigError);
+
+      // Missing getuid or O_NOFOLLOW fails closed when door file exists, returns null on ENOENT.
+      const cleanDoor = path.join(realDir, 'door');
+      const missingDoor = path.join(realDir, 'does-not-exist');
+      expect(readDoorFileStrict(missingDoor, { getuid: null })).toBeNull();
+      expect(readDoorFileStrict(missingDoor, { noFollowFlag: 0 })).toBeNull();
+      expect(() => readDoorFileStrict(cleanDoor, { getuid: null })).toThrow(AmberConfigError);
+      expect(() => readDoorFileStrict(cleanDoor, { noFollowFlag: 0 })).toThrow(AmberConfigError);
+
+      // Named FIFO at ~/.amber/door fails immediately via O_NONBLOCK without blocking.
+      const fifoPath = path.join(realDir, 'fifo-door');
+      execFileSync('mkfifo', ['-m', '600', fifoPath]);
+      expect(() => readDoorFileStrict(fifoPath)).toThrow(AmberConfigError);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
