@@ -118,13 +118,13 @@ Each sandbox has a lease, one hour by default, and commands renew it. When the l
 
 ## Network access
 
-By default, a sandbox has no outbound network access, so commands such as `npm install` fail. Set `network` to allow outbound connections:
+By default, a sandbox can't reach the public internet, so commands such as `npm install` fail. Set `network` to choose its outbound access:
 
 ```typescript
 new AmberSandbox({ id: 'my-project', network: 'trusted' })
 ```
 
-- `'none'`: No outbound access. This is the default.
+- `'none'`: No outbound access.
 - `'trusted'`: Common package registries, git hosts, and AI providers, plus any hosts in `allowHosts`.
 - `'public'`: The public internet.
 
