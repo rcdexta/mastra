@@ -30,6 +30,7 @@ export const DEFAULT_CONFIG: ValidationConfig = {
     // Migration guides aren't embedded in package docs; they stay on the site and in the MCP docs server.
     'reference/migrations/',
     // Third-party integration pages document packages that aren't part of Mastra.
+    'integrations/sandboxes/amber.mdx',
     'integrations/sandboxes/wbx.mdx',
   ],
   // Allow for @mastra/* packages + mastra + create-mastra + mastracode

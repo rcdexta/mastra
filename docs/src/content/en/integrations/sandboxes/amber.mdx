@@ -1,0 +1,141 @@
+---
+title: 'Amber | Sandbox'
+description: 'Run Mastra workspace commands in Amber Firecracker microVMs that sleep while idle and keep their memory and files.'
+---
+
+# Amber
+
+Executes workspace commands in [Amber](https://sandbox.agent.cloud) sandboxes, isolated Firecracker microVMs. A sandbox that's idle sleeps with its memory and files kept, and the next command wakes it. For interface details, see [WorkspaceSandbox interface](/reference/workspace/sandbox).
+
+:::note
+
+The Amber team maintains the `@amber-sandbox/mastra` package. For its versions and full README, see the [npm package](https://www.npmjs.com/package/@amber-sandbox/mastra).
+
+:::
+
+## Before you begin
+
+- An Amber account and API key
+- Node.js `v22.13.0` or later
+- `@mastra/core` `v1.80.0` or later
+
+## Installation
+
+```bash npm2yarn
+npm install @amber-sandbox/mastra
+```
+
+Create an API key in the [Amber console](https://sandbox.agent.cloud/console) and set it:
+
+```bash title=".env"
+AMBER_API_KEY=your-api-key
+```
+
+## Usage
+
+Add an `AmberSandbox` to a workspace and assign it to an agent:
+
+```typescript title="src/mastra/agents/code-agent.ts"
+import { Agent } from '@mastra/core/agent'
+import { Workspace } from '@mastra/core/workspace'
+import { AmberSandbox } from '@amber-sandbox/mastra'
+
+const workspace = new Workspace({
+  sandbox: new AmberSandbox({ id: 'my-project' }),
+})
+
+export const codeAgent = new Agent({
+  id: 'code-agent',
+  name: 'Code Agent',
+  instructions: 'You write and run code in your sandbox.',
+  model: '__GATEWAY_ANTHROPIC_MODEL_SONNET__',
+  workspace,
+})
+```
+
+Register the agent on the Mastra instance:
+
+```typescript title="src/mastra/index.ts"
+import { Mastra } from '@mastra/core'
+import { codeAgent } from './agents/code-agent'
+
+export const mastra = new Mastra({
+  agents: { codeAgent },
+})
+```
+
+Ask the agent to run a command in the sandbox:
+
+```typescript
+const response = await codeAgent.generate('Run `uname -a`.')
+console.log(response.text)
+```
+
+The response includes the sandbox's Linux kernel version.
+
+The `id` is Mastra's name for the sandbox. Amber stores it as a label, so starting a sandbox with the same `id` reconnects to the existing sandbox and its files instead of creating a new one. Every request that uses this agent shares the same sandbox. To give each user or thread its own sandbox, see [Sandboxes per user or thread](/docs/sandbox/overview#sandboxes-per-user-or-thread).
+
+## Verify the setup
+
+Run one command in the sandbox through the registered agent's workspace.
+
+The script deletes the sandbox when it finishes. To keep the sandbox and its files for the agent, call `workspace.stop()` instead of `workspace.destroy()`.
+
+Create a script next to the `src/mastra` directory:
+
+```typescript title="src/verify-sandbox.ts"
+import { mastra } from './mastra'
+
+const workspace = await mastra.getAgent('codeAgent').getWorkspace()
+if (!workspace?.sandbox?.executeCommand) {
+  throw new Error('The agent has no sandbox')
+}
+
+await workspace.init()
+try {
+  const result = await workspace.sandbox.executeCommand('echo', ['Sandbox works'])
+  console.log(result.stdout.trim())
+} finally {
+  await workspace.destroy()
+}
+```
+
+Run it:
+
+```bash
+npx tsx --env-file=.env src/verify-sandbox.ts
+```
+
+The script prints `Sandbox works`. `workspace.init()` starts the sandbox and `workspace.destroy()` deletes it afterward.
+
+## Lifecycle
+
+- `start()` reconnects to the sandbox labeled with `id`, or creates one.
+- `stop()` stops running processes and closes connections. The sandbox and its files stay for the next `start()`.
+- `destroy()` deletes the sandbox and its files.
+
+Each sandbox has a lease, one hour by default, and commands renew it. When the lease ends, Amber deletes the sandbox and its files. Set `ttlSeconds` to change the lease, or set it to `null` to keep the sandbox until `destroy()`.
+
+## Network access
+
+By default, a sandbox has no outbound network access, so commands such as `npm install` fail. Set `network` to allow outbound connections:
+
+```typescript
+new AmberSandbox({ id: 'my-project', network: 'trusted' })
+```
+
+- `'none'`: No outbound access. This is the default.
+- `'trusted'`: Common package registries, git hosts, and AI providers, plus any hosts in `allowHosts`.
+- `'public'`: The public internet.
+
+## Tools and limits
+
+The workspace gets Mastra's command tools, including background processes. `AmberSandbox` has no filesystem, so Mastra's file tools need a separate workspace `filesystem`. A running process can't read input from `stdin`.
+
+For sizes, templates, timeouts, and all constructor options, see the [package README](https://www.npmjs.com/package/@amber-sandbox/mastra).
+
+## Related
+
+- [Sandbox overview](/docs/sandbox/overview)
+- [WorkspaceSandbox interface](/reference/workspace/sandbox)
+- [Workspace class](/reference/workspace/workspace-class)

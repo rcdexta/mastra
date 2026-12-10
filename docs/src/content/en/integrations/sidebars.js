@@ -308,6 +308,7 @@ const sidebars = {
             iconDark: 'https://svgl.app/library/aws_dark.svg',
           },
         },
+        { type: 'doc', id: 'sandboxes/amber', label: 'Amber', customProps: { icon: '/img/integrations/amber.svg' } },
         {
           type: 'doc',
           id: 'sandboxes/apple-container',
